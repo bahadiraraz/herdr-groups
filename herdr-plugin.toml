@@ -1,0 +1,62 @@
+# herdr-groups: groups the sidebar agent list under one header per workspace,
+# keeping Herdr's own rows. The `herdr-groups` binary is a small background
+# process; settings live in Herdr's plugin config dir
+# (herdr plugin config-dir herdr-groups) as config.toml.
+
+id = "herdr-groups"
+name = "herdr-groups"
+version = "0.1.0"
+description = "Groups the sidebar agent list under one header per workspace; Herdr's own rows stay."
+min_herdr_version = "0.9.0"
+platforms = ["macos", "linux"]
+
+[[build]]
+command = ["cargo", "build", "--release"]
+
+# Start the background process when the server starts (no-op if running).
+[[startup]]
+command = ["./target/release/herdr-groups", "start"]
+
+# Watchdog: if the process stopped for any reason, the next agent brings it back.
+[[events]]
+on = "pane.agent_detected"
+command = ["./target/release/herdr-groups", "start"]
+
+# Settings screen: every change is saved and applied right away.
+[[panes]]
+id = "settings"
+title = "herdr-groups settings"
+placement = "popup"
+width = 66
+height = 40
+command = ["./target/release/herdr-groups", "settings"]
+
+[[actions]]
+id = "setup"
+title = "Groups: set up"
+description = "Write the managed sidebar block into config.toml (backup first), reload, start."
+command = ["./target/release/herdr-groups", "setup"]
+
+[[actions]]
+id = "settings"
+title = "Groups: settings"
+description = "Open the herdr-groups settings popup."
+command = ["./target/release/herdr-groups", "open-settings"]
+
+[[actions]]
+id = "start"
+title = "Groups: start"
+description = "Start the background process."
+command = ["./target/release/herdr-groups", "start"]
+
+[[actions]]
+id = "stop"
+title = "Groups: stop"
+description = "Stop it and clear its tokens and sort order (the config block stays)."
+command = ["./target/release/herdr-groups", "stop"]
+
+[[actions]]
+id = "uninstall"
+title = "Groups: remove from config"
+description = "Stop, remove the managed config block (backup first) and the header workspace."
+command = ["./target/release/herdr-groups", "uninstall"]

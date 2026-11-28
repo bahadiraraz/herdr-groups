@@ -1,0 +1,750 @@
+//! The background process: polls Herdr, writes tokens, keeps the header
+//! workspace in shape and redirects clicks on headers. One per session.
+
+use crate::groups::{self, empty_tokens, Plan, Tokens, HEADER_AGENT, HEADER_LABEL};
+use crate::herdr;
+use crate::settings::{self, Settings};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Metadata/view source. Herdr only accepts `plugin:<id>` views from an
+/// installed plugin; HERDR_GROUPS_SOURCE overrides it for running unlinked
+/// (development, test sessions).
+fn source() -> &'static str {
+    static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        std::env::var("HERDR_GROUPS_SOURCE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "plugin:herdr-groups".into())
+    })
+}
+const POLL: Duration = Duration::from_secs(2);
+/// Give up when the server has not answered for this long.
+const GIVE_UP: Duration = Duration::from_secs(30);
+
+static STOP: AtomicBool = AtomicBool::new(false);
+static WAKE: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_term(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+extern "C" fn on_wake(_: libc::c_int) {
+    WAKE.store(true, Ordering::SeqCst);
+}
+
+// ---- per-session state files ----------------------------------------------
+
+fn state_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    let d = PathBuf::from(home).join(".local/state/herdr-groups");
+    std::fs::create_dir_all(&d).ok();
+    d
+}
+
+/// Stable short key for the session socket (FNV-1a, no extra crates).
+fn session_key() -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in herdr::socket_path().to_string_lossy().bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:010x}", h & 0xff_ffff_ffff)
+}
+
+fn pid_file() -> PathBuf {
+    state_dir().join(format!("groups-{}.pid", session_key()))
+}
+
+pub fn log(msg: &str) {
+    use std::io::Write;
+    let p = state_dir().join(format!("groups-{}.log", session_key()));
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)
+    {
+        let t = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "{t} {msg}");
+    }
+}
+
+pub fn running_pid() -> Option<i32> {
+    let pid: i32 = std::fs::read_to_string(pid_file())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    (pid > 0 && unsafe { libc::kill(pid, 0) } == 0).then_some(pid)
+}
+
+/// Ask a running daemon to re-read its settings now.
+pub fn wake() {
+    if let Some(pid) = running_pid() {
+        unsafe { libc::kill(pid, libc::SIGUSR1) };
+    }
+}
+
+// ---- herdr calls --------------------------------------------------------------
+
+fn report(pane: &str, tokens: &Tokens) -> Result<(), String> {
+    let t: serde_json::Map<String, Value> = tokens
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.to_string(),
+                v.clone().map(Value::String).unwrap_or(Value::Null),
+            )
+        })
+        .collect();
+    herdr::call(
+        "pane.report_metadata",
+        json!({"pane_id": pane, "source": source(), "tokens": t}),
+    )
+    .map(|_| ())
+}
+
+/// The view params: sort by group key, optionally by Herdr's own
+/// `state_change_seq` (latest change first), then by our full key.
+pub fn view_params(cfg: &Settings) -> Value {
+    let mut sort = vec![json!({"field": {"token": "gg"}, "order": "asc"})];
+    if cfg.follow_messages {
+        sort.push(json!({"field": "state_change_seq", "order": "desc"}));
+    }
+    sort.push(json!({"field": {"token": "gk"}, "order": "asc"}));
+    let mut p = json!({"source": source(), "label": "groups", "sort": sort});
+    if cfg.only_current_group {
+        // Header entries live in their own workspace, so they drop out too.
+        p["filter"] = json!({"op": "eq", "field": "workspace_id",
+                             "value": {"context": "current_workspace_id"}});
+    }
+    p
+}
+
+fn set_view(cfg: &Settings) -> Result<(), String> {
+    herdr::call("agent.view.set", view_params(cfg)).map(|_| ())
+}
+
+/// Workspace token `$gsum` (the spaces-list agent summary); None clears it.
+fn report_space(wid: &str, text: Option<&str>) -> Result<(), String> {
+    herdr::call(
+        "workspace.report_metadata",
+        json!({"workspace_id": wid, "source": source(), "tokens": {"gsum": text}}),
+    )
+    .map(|_| ())
+}
+
+/// Make a header pane show an empty screen (no prompt, no cursor). Clicking a
+/// header focuses its pane for one frame before the redirect lands; a blank
+/// pane makes that frame barely visible. Returns true once it is blank.
+fn blank(pane: &str) -> bool {
+    let info = herdr::call("pane.process_info", json!({"pane_id": pane}));
+    let sleeping = info
+        .as_ref()
+        .ok()
+        .and_then(|r| {
+            r["process_info"]["foreground_processes"]
+                .as_array()
+                .cloned()
+        })
+        .unwrap_or_default()
+        .iter()
+        .any(|p| p["name"].as_str().is_some_and(|n| n.ends_with("sleep")));
+    if sleeping {
+        return true;
+    }
+    let text = " stty -echo; printf '\\033[?25l\\033[2J\\033[H'; exec sleep 2147483647";
+    let sent =
+        herdr::call("pane.send_input", json!({"pane_id": pane, "text": text})).and_then(|_| {
+            herdr::call(
+                "pane.send_input",
+                json!({"pane_id": pane, "keys": ["Enter"]}),
+            )
+        });
+    match sent {
+        Ok(_) => true,
+        Err(e) => {
+            log(&format!("blanking header pane {pane}: {e}"));
+            false
+        }
+    }
+}
+
+// ---- extra counts ---------------------------------------------------------
+
+fn extras_file() -> PathBuf {
+    state_dir().join(format!("groups-{}-extra.json", session_key()))
+}
+
+/// Last output of `extra_counts_command` (empty when the setting is off).
+pub fn load_extras(cfg: &Settings) -> groups::Extras {
+    if cfg.extra_counts_command.trim().is_empty() {
+        return groups::Extras::new();
+    }
+    std::fs::read_to_string(extras_file())
+        .map(|s| groups::parse_extras(&s))
+        .unwrap_or_default()
+}
+
+/// Run `extra_counts_command` every 10 s (5 s timeout) and cache its output,
+/// so a slow command never holds up the main loop.
+fn extras_watch() {
+    while !STOP.load(Ordering::SeqCst) {
+        let cmd = settings::load().extra_counts_command;
+        if !cmd.trim().is_empty() {
+            match run_with_timeout(&cmd, Duration::from_secs(5)) {
+                Ok(out) => {
+                    let _ = std::fs::write(extras_file(), out);
+                }
+                Err(e) => log(&format!("extra_counts_command: {e}")),
+            }
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        while !STOP.load(Ordering::SeqCst) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+fn run_with_timeout(cmd: &str, limit: Duration) -> Result<String, String> {
+    use std::io::Read;
+    let mut child = Command::new("sh")
+        .args(["-c", cmd])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => {
+                let mut out = String::new();
+                if let Some(mut o) = child.stdout.take() {
+                    let _ = o.read_to_string(&mut out);
+                }
+                return if status.success() {
+                    Ok(out)
+                } else {
+                    Err(format!("exit {status}"))
+                };
+            }
+            None if start.elapsed() > limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("timed out".into());
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+fn find_header_ws(workspaces: &[Value]) -> Option<String> {
+    workspaces
+        .iter()
+        .find(|w| w["label"].as_str() == Some(HEADER_LABEL))
+        .and_then(|w| w["workspace_id"].as_str())
+        .map(String::from)
+}
+
+/// Panes of the header workspace, in drawing order.
+fn header_panes(ws: &str) -> Result<Vec<String>, String> {
+    Ok(herdr::list("pane.list", "panes")?
+        .iter()
+        .filter(|p| p["workspace_id"].as_str() == Some(ws))
+        .filter_map(|p| p["pane_id"].as_str().map(String::from))
+        .collect())
+}
+
+/// Make the header workspace hold exactly `need` panes (at least one), all
+/// reported as HEADER_AGENT. Only ever touches our own workspace, never
+/// steals focus.
+fn ensure_headers(
+    ws: Option<String>,
+    need: usize,
+    agents: &[Value],
+) -> Result<(String, Vec<String>), String> {
+    let ws = match ws {
+        Some(w) => w,
+        None => {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+            let r = herdr::call(
+                "workspace.create",
+                json!({"label": HEADER_LABEL, "cwd": home, "focus": false}),
+            )?;
+            let w = r["workspace"]["workspace_id"]
+                .as_str()
+                .ok_or("workspace.create: no id")?
+                .to_string();
+            log(&format!("header workspace created: {w}"));
+            w
+        }
+    };
+    let want = need.max(1);
+    let mut panes = header_panes(&ws)?;
+    while panes.len() < want {
+        let last = panes.last().ok_or("header workspace has no panes")?;
+        herdr::call(
+            "pane.split",
+            json!({"direction": "down", "target_pane_id": last, "focus": false}),
+        )?;
+        panes = header_panes(&ws)?;
+    }
+    while panes.len() > want {
+        herdr::call("pane.close", json!({"pane_id": panes.last()}))?;
+        panes = header_panes(&ws)?;
+    }
+    let kind: HashMap<&str, &str> = agents
+        .iter()
+        .filter_map(|a| Some((a["pane_id"].as_str()?, a["agent"].as_str()?)))
+        .collect();
+    for p in &panes {
+        if kind.get(p.as_str()) != Some(&HEADER_AGENT) {
+            herdr::call(
+                "pane.report_agent",
+                json!({"pane_id": p, "source": source(), "agent": HEADER_AGENT, "state": "idle"}),
+            )?;
+        }
+    }
+    Ok((ws, panes))
+}
+
+pub fn close_headers() {
+    let ws = herdr::list("workspace.list", "workspaces")
+        .ok()
+        .and_then(|w| find_header_ws(&w));
+    if let Some(ws) = ws {
+        match herdr::call("workspace.close", json!({"workspace_id": ws})) {
+            Ok(_) => log(&format!("header workspace closed: {ws}")),
+            Err(e) => log(&format!("closing header workspace: {e}")),
+        }
+    }
+}
+
+/// Clear our sort view and every token we own, on every pane.
+pub fn clear_all() {
+    if let Err(e) = herdr::call("agent.view.clear", json!({"source": source()})) {
+        log(&format!("view.clear: {e}"));
+    }
+    let empty = empty_tokens();
+    for p in herdr::list("pane.list", "panes").unwrap_or_default() {
+        if let Some(id) = p["pane_id"].as_str() {
+            let _ = report(id, &empty);
+        }
+    }
+    for w in herdr::list("workspace.list", "workspaces").unwrap_or_default() {
+        if let Some(id) = w["workspace_id"].as_str() {
+            let _ = report_space(id, None);
+        }
+    }
+}
+
+pub struct Snapshot {
+    pub agents: Vec<Value>,
+    pub workspaces: Vec<Value>,
+    pub tabs: Vec<Value>,
+}
+
+pub fn snapshot() -> Result<Snapshot, String> {
+    Ok(Snapshot {
+        agents: herdr::list("agent.list", "agents")?,
+        workspaces: herdr::list("workspace.list", "workspaces")?,
+        tabs: herdr::list("tab.list", "tabs")?,
+    })
+}
+
+/// What the sidebar would show right now (used by the settings preview).
+pub fn preview(cfg: &Settings) -> Result<(Snapshot, Plan, Option<String>), String> {
+    let snap = snapshot()?;
+    let ws = find_header_ws(&snap.workspaces);
+    let panes = match &ws {
+        Some(w) => header_panes(w)?,
+        None => vec![],
+    };
+    let extra = load_extras(cfg);
+    let plan = groups::compute(
+        &snap.agents,
+        &snap.workspaces,
+        &snap.tabs,
+        ws.as_deref(),
+        &panes,
+        &groups::Ctx::new(cfg, &extra),
+    );
+    Ok((snap, plan, ws))
+}
+
+// ---- click redirect -------------------------------------------------------
+
+/// State shared between the main loop and the focus watcher.
+#[derive(Default)]
+struct Shared {
+    /// Header/gap pane -> workspace to send the user to.
+    redirect: HashMap<String, String>,
+    header_ws: Option<String>,
+    /// Workspace of the last focused agent pane (for follow_focus).
+    focused_ws: Option<String>,
+}
+
+type SharedRef = Arc<Mutex<Shared>>;
+
+/// First string under `key` anywhere in the event (its shape varies a bit
+/// between the event envelope and the payload).
+fn find_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    match v {
+        Value::Object(m) => {
+            if let Some(p) = m.get(key).and_then(Value::as_str) {
+                return Some(p);
+            }
+            m.values().find_map(|x| find_str(x, key))
+        }
+        Value::Array(a) => a.iter().find_map(|x| find_str(x, key)),
+        _ => None,
+    }
+}
+
+/// Listen for pane.focused: a click on a header or gap entry focuses a pane
+/// in the header workspace; send the user to that group's workspace instead.
+fn focus_watch(shared: SharedRef) {
+    while !STOP.load(Ordering::SeqCst) {
+        let res = (|| -> Result<(), String> {
+            let mut s = herdr::connect(Some(Duration::from_secs(1)))?;
+            herdr::send(
+                &mut s,
+                "herdr-groups-focus",
+                "events.subscribe",
+                json!({"subscriptions": [{"type": "pane.focused"}]}),
+            )?;
+            let mut r = BufReader::new(s);
+            let mut line = String::new();
+            while !STOP.load(Ordering::SeqCst) {
+                line.clear();
+                match r.read_line(&mut line) {
+                    Ok(0) => return Ok(()),
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        // Partial lines stay in `line`'s buffer only on success,
+                        // so a timeout here just means no event yet.
+                        continue;
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                let Some(pane) = find_str(&msg, "pane_id") else {
+                    continue;
+                };
+                let ws = find_str(&msg, "workspace_id").map(String::from);
+                let target = {
+                    let Ok(mut sh) = shared.lock() else { continue };
+                    let target = sh.redirect.get(pane).cloned();
+                    if target.is_none() && ws.is_some() && ws != sh.header_ws {
+                        sh.focused_ws = ws;
+                        WAKE.store(true, Ordering::SeqCst);
+                    }
+                    target
+                };
+                if let Some(ws) = target {
+                    if let Err(e) = herdr::call("workspace.focus", json!({"workspace_id": ws})) {
+                        log(&format!("focus redirect: {e}"));
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            log(&format!("focus watcher: {e}"));
+        }
+        sleep_until_stop(Duration::from_secs(2));
+    }
+}
+
+fn sleep_until_stop(d: Duration) {
+    let end = Instant::now() + d;
+    while !STOP.load(Ordering::SeqCst) && !WAKE.load(Ordering::SeqCst) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+// ---- main loop ----------------------------------------------------------------
+
+/// Minimum time between two follow_focus reorders, so the list does not
+/// jump under the mouse while the user clicks around in the sidebar.
+const PIN_SETTLE: Duration = Duration::from_secs(1);
+
+/// The group kept on top by follow_focus.
+struct Pin {
+    ws: Option<String>,
+    changed: Instant,
+}
+
+impl Pin {
+    /// Take the focused workspace as the new pin, unless it is already the
+    /// top group (no reorder needed) or the last change was too recent.
+    /// Returns how long to wait before trying again, if anything is pending.
+    fn update(&mut self, wanted: Option<String>, top: Option<&String>) -> Option<Duration> {
+        if wanted.is_none() || wanted == self.ws || wanted.as_ref() == top {
+            return None;
+        }
+        let since = self.changed.elapsed();
+        if since < PIN_SETTLE {
+            return Some(PIN_SETTLE - since);
+        }
+        self.ws = wanted;
+        self.changed = Instant::now();
+        None
+    }
+}
+
+/// What the main loop remembers between rounds.
+struct LoopState {
+    /// Pane tokens as last reported, to skip unchanged writes.
+    written: BTreeMap<String, Tokens>,
+    /// Workspace summary tokens as last reported.
+    spaces: BTreeMap<String, Option<String>>,
+    /// Header panes already showing a blank screen.
+    blanked: HashSet<String>,
+    pin: Pin,
+}
+
+fn round(
+    cfg: &Settings,
+    st: &mut LoopState,
+    shared: &SharedRef,
+) -> Result<Option<Duration>, String> {
+    let snap = snapshot()?;
+    let ws = find_header_ws(&snap.workspaces);
+    let extra = load_extras(cfg);
+    let pin = &mut st.pin;
+    let compute = |hws: Option<&str>, panes: &[String], pinned: Option<&str>| {
+        let ctx = groups::Ctx {
+            cfg,
+            pinned,
+            extra: &extra,
+        };
+        groups::compute(&snap.agents, &snap.workspaces, &snap.tabs, hws, panes, &ctx)
+    };
+    let mut retry = None;
+    if cfg.follow_focus {
+        let wanted = shared.lock().ok().and_then(|s| s.focused_ws.clone());
+        let current = compute(ws.as_deref(), &[], pin.ws.as_deref());
+        retry = pin.update(wanted, current.order.first());
+    } else {
+        pin.ws = None;
+    }
+    let need = if cfg.only_current_group {
+        1 // headers are filtered out in this mode; keep the workspace minimal
+    } else {
+        compute(ws.as_deref(), &[], pin.ws.as_deref()).need
+    };
+    let (ws, panes) = ensure_headers(ws, need, &snap.agents)?;
+    for p in &panes {
+        if !st.blanked.contains(p) && blank(p) {
+            st.blanked.insert(p.clone());
+        }
+    }
+    st.blanked.retain(|p| panes.contains(p));
+    let plan = compute(Some(&ws), &panes, pin.ws.as_deref());
+    // Focus landing on the header workspace any other way (e.g. from the
+    // spaces list) goes to the first group too; never strand the user there.
+    let fallback = plan.redirect.values().next().cloned();
+    if let Ok(mut sh) = shared.lock() {
+        sh.header_ws = Some(ws.clone());
+        sh.redirect = plan.redirect.clone();
+        if let Some(f) = fallback {
+            for p in &panes {
+                sh.redirect.entry(p.clone()).or_insert_with(|| f.clone());
+            }
+        }
+    }
+    let written = &mut st.written;
+    for (pid, tok) in &plan.tokens {
+        if written.get(pid) != Some(tok) {
+            report(pid, tok)?;
+            written.insert(pid.clone(), tok.clone());
+        }
+    }
+    let gone: Vec<String> = written
+        .keys()
+        .filter(|p| !plan.tokens.contains_key(*p))
+        .cloned()
+        .collect();
+    for p in gone {
+        let _ = report(&p, &empty_tokens());
+        written.remove(&p);
+    }
+    // Agent summary next to each workspace in the spaces list.
+    let summary = if cfg.spaces_summary {
+        groups::spaces_summary(&snap.agents, &snap.workspaces, Some(&ws), cfg)
+    } else {
+        snap.workspaces
+            .iter()
+            .filter_map(|w| Some((w["workspace_id"].as_str()?.to_string(), None)))
+            .collect()
+    };
+    for (wid, text) in &summary {
+        if st.spaces.get(wid) != Some(text) {
+            report_space(wid, text.as_deref())?;
+            st.spaces.insert(wid.clone(), text.clone());
+        }
+    }
+    st.spaces.retain(|w, _| summary.contains_key(w));
+    // Every round: Herdr resets the view when the config is reloaded.
+    set_view(cfg)?;
+    Ok(retry)
+}
+
+pub fn run(once: bool) {
+    unsafe {
+        libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_term as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGUSR1, on_wake as *const () as libc::sighandler_t);
+    }
+    log(&format!(
+        "started pid={} socket={}",
+        std::process::id(),
+        herdr::socket_path().display()
+    ));
+    let shared: SharedRef = Arc::default();
+    if !once {
+        let s = shared.clone();
+        std::thread::spawn(move || focus_watch(s));
+    }
+    if !once {
+        std::thread::spawn(extras_watch);
+    }
+    let mut st = LoopState {
+        written: BTreeMap::new(),
+        spaces: BTreeMap::new(),
+        blanked: HashSet::new(),
+        pin: Pin {
+            ws: None,
+            changed: Instant::now() - PIN_SETTLE,
+        },
+    };
+    let mut last_ok = Instant::now();
+    let mut active = true; // assume something to clear on a disabled start
+    while !STOP.load(Ordering::SeqCst) {
+        WAKE.store(false, Ordering::SeqCst);
+        let cfg = settings::load();
+        let mut wait = POLL;
+        let res = if cfg.enabled {
+            active = true;
+            round(&cfg, &mut st, &shared).map(|retry| {
+                if let Some(r) = retry {
+                    wait = r.min(POLL);
+                }
+            })
+        } else {
+            if active {
+                // Grouping switched off: back to Herdr's own flat list.
+                clear_all();
+                close_headers();
+                st.written.clear();
+                st.spaces.clear();
+                st.blanked.clear();
+                if let Ok(mut sh) = shared.lock() {
+                    *sh = Shared::default();
+                }
+                active = false;
+            }
+            herdr::call("agent.list", json!({})).map(|_| ())
+        };
+        match res {
+            Ok(()) => last_ok = Instant::now(),
+            Err(e) => {
+                log(&format!("round failed: {e}"));
+                if last_ok.elapsed() > GIVE_UP {
+                    log("server not answering, exiting");
+                    return;
+                }
+            }
+        }
+        if once {
+            return;
+        }
+        sleep_until_stop(wait);
+    }
+    clear_all();
+    close_headers();
+    log("stopped, tokens cleared, header workspace closed");
+}
+
+/// `--run`: the daemon itself, guarded by a per-session flock so two hooks
+/// starting at the same moment cannot run two daemons.
+pub fn run_locked() {
+    use std::os::fd::AsRawFd;
+    let lock_path = pid_file().with_extension("pid.lock");
+    let Ok(lock) = std::fs::File::create(&lock_path) else {
+        return;
+    };
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return;
+    }
+    let me = std::process::id().to_string();
+    let _ = std::fs::write(pid_file(), &me);
+    run(false);
+    if std::fs::read_to_string(pid_file())
+        .map(|s| s.trim() == me)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::remove_file(pid_file());
+    }
+}
+
+/// `--start`: spawn `--run` detached, unless one is already running.
+pub fn start() -> Result<(), String> {
+    if running_pid().is_some() {
+        return Ok(());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("--run")
+        .env("HERDR_SOCKET_PATH", herdr::socket_path())
+        .env("HERDR_GROUPS_SETTINGS", settings::path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn().map(|_| ()).map_err(|e| format!("spawn: {e}"))
+}
+
+/// `--stop`: SIGTERM the daemon (it cleans up itself); clean up directly if
+/// none is running.
+pub fn stop() {
+    match running_pid() {
+        Some(pid) => {
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            for _ in 0..50 {
+                if running_pid().is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        None => {
+            clear_all();
+            close_headers();
+        }
+    }
+}

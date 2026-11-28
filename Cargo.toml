@@ -1,0 +1,23 @@
+[package]
+name = "herdr-groups"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+authors = ["Bahadır Araz"]
+description = "Groups the Herdr sidebar agent list under one header per workspace, keeping Herdr's native rows."
+license = "MIT"
+repository = "https://github.com/bahadiraraz/herdr-groups"
+readme = "README.md"
+keywords = ["herdr", "terminal", "agents", "sidebar", "tui"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+toml_edit = "0.22"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
