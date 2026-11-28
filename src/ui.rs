@@ -136,6 +136,13 @@ const FIELDS: &[(&str, &str, &str, &str, &str)] = &[
         "{\"ad\": {\"total\", \"awake\", \"working\"}} basan kabuk komutu; boş = kapalı.",
     ),
     (
+        "header_workspace",
+        "Header workspace",
+        "Başlık workspace'i",
+        "Keep header panes inside this workspace (label prefix), hidden behind its first pane; empty = own workspace.",
+        "Başlık pane'leri bu workspace'te (ad başı) ilk pane'in arkasında saklı dursun; boş = ayrı workspace.",
+    ),
+    (
         "only_current_group",
         "Only current workspace",
         "Yalnız bu workspace",
@@ -185,6 +192,7 @@ fn text_value(s: &Settings, key: &str) -> String {
         "sleeping_agent_kinds" => s.sleeping_kinds.join(", "),
         "header_color" => s.header_color.clone(),
         "extra_counts_command" => s.extra_counts_command.clone(),
+        "header_workspace" => s.header_workspace.clone(),
         "status_order" => s.status_order.join(","),
         _ => String::new(),
     }
@@ -249,6 +257,7 @@ impl Ui {
         );
         rows.push(sec("Integrations", "Bağlantılar"));
         rows.push(Row::Field("extra_counts_command"));
+        rows.push(Row::Field("header_workspace"));
         rows.push(sec("Icons (per workspace)", "Simgeler (workspace başına)"));
         let mut labels: Vec<String> = workspaces.to_vec();
         for k in self.cfg.icons.keys() {
@@ -375,6 +384,7 @@ impl Ui {
                         };
                     }
                     "extra_counts_command" => self.cfg.extra_counts_command = text,
+                    "header_workspace" => self.cfg.header_workspace = text,
                     "header_color" => {
                         self.cfg.header_color = if text.is_empty() { "auto".into() } else { text }
                     }

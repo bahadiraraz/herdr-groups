@@ -59,6 +59,9 @@ pub struct Settings {
     /// Shell command printing {"label": {"total", "awake", "working"}} for
     /// agents that live outside Herdr; empty = off.
     pub extra_counts_command: String,
+    /// Label (prefix) of an existing workspace to hold the header panes,
+    /// zoomed away behind its first pane; empty = a workspace of our own.
+    pub header_workspace: String,
     /// Workspace label -> icon shown before the header text.
     pub icons: BTreeMap<String, String>,
 }
@@ -84,6 +87,7 @@ impl Default for Settings {
             only_current_group: false,
             spaces_summary: true,
             extra_counts_command: String::new(),
+            header_workspace: String::new(),
             icons: BTreeMap::new(),
         }
     }
@@ -187,6 +191,7 @@ pub fn parse(text: &str) -> Settings {
         only_current_group: b("only_current_group", d.only_current_group),
         spaces_summary: b("spaces_summary", d.spaces_summary),
         extra_counts_command: st("extra_counts_command", ""),
+        header_workspace: st("header_workspace", ""),
         icons,
     }
 }
@@ -246,6 +251,7 @@ pub fn render(text: &str, s: &Settings) -> String {
         "extra_counts_command",
         value(s.extra_counts_command.as_str()),
     );
+    set("header_workspace", value(s.header_workspace.as_str()));
     let mut icons = Table::new();
     for (k, v) in &s.icons {
         icons[k.as_str()] = value(v.as_str());

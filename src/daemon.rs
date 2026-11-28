@@ -249,32 +249,100 @@ fn run_with_timeout(cmd: &str, limit: Duration) -> Result<String, String> {
     }
 }
 
-fn find_header_ws(workspaces: &[Value]) -> Option<String> {
+/// Where the header panes live: (workspace, hosted). Hosted means inside a
+/// workspace the user already has (setting `header_workspace`, a label
+/// prefix), zoomed away behind its first pane, so no extra row shows up in
+/// the spaces list. Otherwise a workspace of our own (HEADER_LABEL).
+fn header_place(workspaces: &[Value]) -> Option<(String, bool)> {
+    let host = settings::load().header_workspace;
+    let host = host.trim();
+    if !host.is_empty() {
+        let hit = workspaces.iter().find(|w| {
+            w["label"]
+                .as_str()
+                .is_some_and(|l| l != HEADER_LABEL && l.starts_with(host))
+        });
+        if let Some(id) = hit.and_then(|w| w["workspace_id"].as_str()) {
+            return Some((id.to_string(), true));
+        }
+    }
     workspaces
         .iter()
         .find(|w| w["label"].as_str() == Some(HEADER_LABEL))
         .and_then(|w| w["workspace_id"].as_str())
-        .map(String::from)
+        .map(|id| (id.to_string(), false))
 }
 
-/// Panes of the header workspace, in drawing order.
-fn header_panes(ws: &str) -> Result<Vec<String>, String> {
-    Ok(herdr::list("pane.list", "panes")?
+/// Header panes of `ws` in drawing order, plus (when hosted) the host's own
+/// first pane, which the headers hide behind.
+fn header_panes(ws: &str, hosted: bool) -> Result<(Vec<String>, Option<String>), String> {
+    let panes: Vec<String> = herdr::list("pane.list", "panes")?
         .iter()
         .filter(|p| p["workspace_id"].as_str() == Some(ws))
         .filter_map(|p| p["pane_id"].as_str().map(String::from))
-        .collect())
+        .collect();
+    if !hosted {
+        return Ok((panes, None));
+    }
+    let kinds: HashMap<String, String> = herdr::list("agent.list", "agents")?
+        .iter()
+        .filter_map(|a| Some((a["pane_id"].as_str()?.into(), a["agent"].as_str()?.into())))
+        .collect();
+    let is_header = |p: &String| kinds.get(p).map(String::as_str) == Some(HEADER_AGENT);
+    let home = panes.iter().find(|p| !is_header(p)).cloned();
+    Ok((
+        panes.iter().filter(|p| is_header(p)).cloned().collect(),
+        home,
+    ))
+}
+
+fn report_header(pane: &str) -> Result<(), String> {
+    herdr::call(
+        "pane.report_agent",
+        json!({"pane_id": pane, "source": source(), "agent": HEADER_AGENT, "state": "unknown"}),
+    )
+    .map(|_| ())
+}
+
+/// Hosted: the header panes sit in a column right of the host's first pane,
+/// which stays zoomed so only it shows.
+fn ensure_hosted(ws: &str, want: usize) -> Result<(Vec<String>, Option<String>), String> {
+    let (mut panes, home) = header_panes(ws, true)?;
+    let home = home.ok_or("header workspace has no pane of its own")?;
+    while panes.len() < want {
+        let (target, dir, ratio) = match panes.last() {
+            Some(last) => (last.clone(), "down", Value::Null),
+            None => (home.clone(), "right", json!(0.97)),
+        };
+        let r = herdr::call(
+            "pane.split",
+            json!({"direction": dir, "target_pane_id": target, "ratio": ratio, "focus": false}),
+        )?;
+        let id = r["pane"]["pane_id"].as_str().ok_or("pane.split: no id")?;
+        report_header(id)?;
+        panes = header_panes(ws, true)?.0;
+    }
+    while panes.len() > want {
+        herdr::call("pane.close", json!({"pane_id": panes.last()}))?;
+        panes = header_panes(ws, true)?.0;
+    }
+    herdr::call("pane.zoom", json!({"pane_id": home, "mode": "on"}))?;
+    Ok((panes, Some(home)))
 }
 
 /// Make the header workspace hold exactly `need` panes (at least one), all
 /// reported as HEADER_AGENT. Only ever touches our own workspace, never
 /// steals focus.
 fn ensure_headers(
-    ws: Option<String>,
+    place: Option<(String, bool)>,
     need: usize,
     agents: &[Value],
-) -> Result<(String, Vec<String>), String> {
-    let ws = match ws {
+) -> Result<(String, Vec<String>, Option<String>), String> {
+    if let Some((ws, true)) = &place {
+        let (panes, home) = ensure_hosted(ws, need.max(1))?;
+        return Ok((ws.clone(), panes, home));
+    }
+    let ws = match place.map(|(w, _)| w) {
         Some(w) => w,
         None => {
             let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
@@ -291,18 +359,18 @@ fn ensure_headers(
         }
     };
     let want = need.max(1);
-    let mut panes = header_panes(&ws)?;
+    let mut panes = header_panes(&ws, false)?.0;
     while panes.len() < want {
         let last = panes.last().ok_or("header workspace has no panes")?;
         herdr::call(
             "pane.split",
             json!({"direction": "down", "target_pane_id": last, "focus": false}),
         )?;
-        panes = header_panes(&ws)?;
+        panes = header_panes(&ws, false)?.0;
     }
     while panes.len() > want {
         herdr::call("pane.close", json!({"pane_id": panes.last()}))?;
-        panes = header_panes(&ws)?;
+        panes = header_panes(&ws, false)?.0;
     }
     let kind: HashMap<&str, &str> = agents
         .iter()
@@ -316,18 +384,31 @@ fn ensure_headers(
             )?;
         }
     }
-    Ok((ws, panes))
+    Ok((ws, panes, None))
 }
 
 pub fn close_headers() {
-    let ws = herdr::list("workspace.list", "workspaces")
+    let place = herdr::list("workspace.list", "workspaces")
         .ok()
-        .and_then(|w| find_header_ws(&w));
-    if let Some(ws) = ws {
-        match herdr::call("workspace.close", json!({"workspace_id": ws})) {
+        .and_then(|w| header_place(&w));
+    match place {
+        Some((ws, true)) => {
+            // Hosted: close only our header panes, never the user's workspace.
+            if let Ok((panes, home)) = header_panes(&ws, true) {
+                for p in panes {
+                    let _ = herdr::call("pane.close", json!({"pane_id": p}));
+                }
+                if let Some(h) = home {
+                    let _ = herdr::call("pane.zoom", json!({"pane_id": h, "mode": "off"}));
+                }
+                log(&format!("header panes closed in {ws}"));
+            }
+        }
+        Some((ws, false)) => match herdr::call("workspace.close", json!({"workspace_id": ws})) {
             Ok(_) => log(&format!("header workspace closed: {ws}")),
             Err(e) => log(&format!("closing header workspace: {e}")),
-        }
+        },
+        None => {}
     }
 }
 
@@ -366,9 +447,10 @@ pub fn snapshot() -> Result<Snapshot, String> {
 /// What the sidebar would show right now (used by the settings preview).
 pub fn preview(cfg: &Settings) -> Result<(Snapshot, Plan, Option<String>), String> {
     let snap = snapshot()?;
-    let ws = find_header_ws(&snap.workspaces);
-    let panes = match &ws {
-        Some(w) => header_panes(w)?,
+    let place = header_place(&snap.workspaces);
+    let ws = place.as_ref().map(|(w, _)| w.clone());
+    let panes = match &place {
+        Some((w, hosted)) => header_panes(w, *hosted)?.0,
         None => vec![],
     };
     let extra = load_extras(cfg);
@@ -391,6 +473,8 @@ struct Shared {
     /// Header/gap pane -> workspace to send the user to.
     redirect: HashMap<String, String>,
     header_ws: Option<String>,
+    /// Hosted mode: the host's own pane the headers hide behind.
+    home: Option<String>,
     /// Workspace of the last focused agent pane (for follow_focus).
     focused_ws: Option<String>,
 }
@@ -450,16 +534,23 @@ fn focus_watch(shared: SharedRef) {
                     continue;
                 };
                 let ws = find_str(&msg, "workspace_id").map(String::from);
-                let target = {
+                let (target, home) = {
                     let Ok(mut sh) = shared.lock() else { continue };
                     let target = sh.redirect.get(pane).cloned();
+                    let home = sh.home.clone();
                     if target.is_none() && ws.is_some() && ws != sh.header_ws {
                         sh.focused_ws = ws;
                         WAKE.store(true, Ordering::SeqCst);
                     }
-                    target
+                    (target, home)
                 };
                 if let Some(ws) = target {
+                    // Hosted: give focus back to the host's own pane first, so
+                    // opening that workspace later shows it, not a header.
+                    if let Some(h) = home {
+                        let _ = herdr::call("pane.focus", json!({"pane_id": h}));
+                        let _ = herdr::call("pane.zoom", json!({"pane_id": h, "mode": "on"}));
+                    }
                     if let Err(e) = herdr::call("workspace.focus", json!({"workspace_id": ws})) {
                         log(&format!("focus redirect: {e}"));
                     }
@@ -528,7 +619,20 @@ fn round(
     shared: &SharedRef,
 ) -> Result<Option<Duration>, String> {
     let snap = snapshot()?;
-    let ws = find_header_ws(&snap.workspaces);
+    let place = header_place(&snap.workspaces);
+    let ws = place.as_ref().map(|(w, _)| w.clone());
+    if matches!(place, Some((_, true))) {
+        // Moved into a host workspace: our own header workspace is not needed.
+        if let Some(own) = snap
+            .workspaces
+            .iter()
+            .find(|w| w["label"].as_str() == Some(HEADER_LABEL))
+            .and_then(|w| w["workspace_id"].as_str())
+        {
+            herdr::call("workspace.close", json!({"workspace_id": own}))?;
+            log(&format!("own header workspace closed: {own}"));
+        }
+    }
     let extra = load_extras(cfg);
     let pin = &mut st.pin;
     let compute = |hws: Option<&str>, panes: &[String], pinned: Option<&str>| {
@@ -552,7 +656,7 @@ fn round(
     } else {
         compute(ws.as_deref(), &[], pin.ws.as_deref()).need
     };
-    let (ws, panes) = ensure_headers(ws, need, &snap.agents)?;
+    let (ws, panes, home) = ensure_headers(place, need, &snap.agents)?;
     for p in &panes {
         if !st.blanked.contains(p) && blank(p) {
             st.blanked.insert(p.clone());
@@ -565,6 +669,7 @@ fn round(
     let fallback = plan.redirect.values().next().cloned();
     if let Ok(mut sh) = shared.lock() {
         sh.header_ws = Some(ws.clone());
+        sh.home = home.clone();
         sh.redirect = plan.redirect.clone();
         if let Some(f) = fallback {
             for p in &panes {

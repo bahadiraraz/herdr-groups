@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""hc-uyku: herdr-core (hc) içindeki Claude ajanlarını kurallı başlatır, boştakileri
+uyutur (süreç kapanır, RAM sıfır) ve mesaj gelince aynı oturumla uyandırır.
+
+Kurallar (her başlatmada kendiliğinden):
+  --dangerously-skip-permissions, --model $HC_UYKU_MODEL (varsayılan claude-opus-5-5),
+  --no-parent (başlatan bitince ölmesin), konuşma kaydını kapatan ortam değişkenleri temizlenir.
+
+Komutlar:
+  hc-uyku baslat <ad> <dizin> ["ilk görev"]   yeni ajan
+  hc-uyku gonder <ad> "<mesaj>"                uyuyorsa uyandırır, sonra iletir
+  hc-uyku uyandir <ad>                         mesajsız uyandır
+  hc-uyku uyut <ad> [--zorla]                  boştaysa temiz kapat (Ctrl+D iki kez)
+  hc-uyku uyut-bosta                           boştaki bütün kayıtlı ajanları uyut
+  hc-uyku tasi-herdr <ad>                      Herdr'daki boş ajanı hc'ye taşı (aynı oturum)
+  hc-uyku durum                                liste + elle uyandırma komutları
+  hc-uyku izle [dakika]                        sürekli: N dk (varsayılan 30) boş kalanı uyut
+                                                 arka planda: hc run --bg --no-parent --keep --name hc-uyku-izle -- hc-uyku izle
+Kayıt: ~/.local/state/hc-uyku/kayit.json (atomik yazım + .bak yedeği)
+"""
+import glob, json, os, re, shutil, subprocess, sys, time
+
+MODEL = os.environ.get("HC_UYKU_MODEL", "claude-opus-5-5")
+DIR = os.path.expanduser("~/.local/state/hc-uyku")
+DB = os.path.join(DIR, "kayit.json")
+LOG = os.path.join(DIR, "hc-uyku.log")
+TEMIZ_ENV = ["CLAUDE_CODE_CHILD_SESSION", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID",
+             "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_EXECPATH",
+             "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_PID", "CLAUDE_CODE_CHILD_NOTES_DIR",
+             "HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID"]
+# Claude'un altında bunlar çalışıyorsa arka planda iş var: uyutma.
+ARKA_PLAN = re.compile(r"(^|/)(bash|zsh|sh|fish|sleep|tail|watch|fswatch|make|pytest|cargo)(\s|$)")
+
+
+def say(m):
+    print(m, flush=True)
+    os.makedirs(DIR, exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), m))
+
+
+def load():
+    for p in (DB, DB + ".bak"):
+        try:
+            with open(p) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            continue
+    return {}
+
+
+def save(d):
+    os.makedirs(DIR, exist_ok=True)
+    if os.path.exists(DB):
+        shutil.copyfile(DB, DB + ".bak")
+    tmp = DB + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, DB)
+
+
+def hc(*args, timeout=90):
+    exe = shutil.which("hc") or os.path.expanduser("~/.local/bin/hc")
+    cmd = [exe, args[0]] + ([] if args[0] == "read" else ["--json"]) + list(args[1:])
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if args[0] == "read":
+        return r.stdout
+    try:
+        return json.loads(r.stdout or r.stderr or "{}")
+    except ValueError:
+        return {"error": {"message": (r.stderr or r.stdout)[:200]}}
+
+
+def canli(ad):
+    d = hc("get", ad, timeout=15)
+    return d if "error" not in d and d.get("state") == "live" else None
+
+
+def oturum_dosyasi(sid):
+    hits = [p for p in glob.glob(os.path.expanduser("~/.claude/projects/*/%s.jsonl" % sid)) if os.path.getsize(p) > 0]
+    return max(hits, key=os.path.getmtime) if hits else None
+
+
+def son_oturum(cwd, t0):
+    """Yeni açılan ajanın oturum kimliği: o dizinin proje klasöründe t0'dan sonra yazılan jsonl."""
+    proj = os.path.expanduser("~/.claude/projects/" + re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(cwd)))
+    for _ in range(60):
+        files = [p for p in glob.glob(proj + "/*.jsonl") if os.path.getmtime(p) >= t0 - 1]
+        if files:
+            return os.path.basename(max(files, key=os.path.getmtime))[:-6]
+        time.sleep(1)
+    return None
+
+
+def run_argv(ad, cwd, resume=None, gorev=None):
+    a = ["run", "--bg", "--no-parent", "--name", ad, "--cwd", cwd, "--", "env"]
+    for v in TEMIZ_ENV:
+        a += ["-u", v]
+    a += ["CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1", "claude"]
+    if resume:
+        a += ["--resume", resume]
+    a += ["--dangerously-skip-permissions", "--model", MODEL]
+    if gorev:
+        a.append(gorev)
+    return a
+
+
+def elle(r):
+    return "hc run --bg --no-parent --name %s --cwd '%s' -- claude --resume %s --dangerously-skip-permissions --model %s" % (
+        r["ad"], r["cwd"], r.get("oturum"), MODEL)
+
+
+def ad_kontrol(ad):
+    if not re.fullmatch(r"[a-z0-9_-]{1,32}", ad):
+        raise SystemExit("ad yalnız a-z 0-9 - _ ve en çok 32 karakter olabilir: %s" % ad)
+
+
+def baslat(ad, cwd, gorev=None):
+    ad_kontrol(ad)
+    cwd = os.path.realpath(os.path.expanduser(cwd))
+    if canli(ad):
+        raise SystemExit("zaten çalışıyor: %s" % ad)
+    t0 = time.time()
+    res = hc(*run_argv(ad, cwd, gorev=gorev))
+    if "error" in res:
+        raise SystemExit("başlatılamadı: %s" % res["error"].get("message"))
+    sid = son_oturum(cwd, t0)
+    d = load()
+    d[ad] = {"ad": ad, "cwd": cwd, "oturum": sid, "durum": "uyanik", "zaman": time.time()}
+    save(d)
+    say("BAŞLADI %s (oturum %s). İlk kez açılan klasörde güven sorusu çıkarsa: hc keys %s down enter" % (ad, sid, ad))
+
+
+def hazir(ad, saniye):
+    deadline = time.time() + saniye
+    while time.time() < deadline:
+        g = canli(ad) or {}
+        if (g.get("status") or {}).get("state") in ("idle", "done") and taslak(hc("read", ad, "--lines", "0", timeout=15)) is not None:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def uyandir(ad, mesaj=None):
+    d = load()
+    r = d.get(ad)
+    if not r:
+        raise SystemExit("kayıt yok: %s (hc-uyku durum)" % ad)
+    if canli(ad):
+        if mesaj:
+            res = hc("send", ad, mesaj, timeout=120)
+            if "error" in res:
+                raise SystemExit("iletilemedi: %s" % res["error"].get("message"))
+            say("İLETİLDİ %s" % ad)
+        return
+    if not r.get("oturum") or not oturum_dosyasi(r["oturum"]):
+        raise SystemExit("oturum dosyası yok, uyandırılamaz: %s" % ad)
+    eski = hc("get", ad, timeout=15)
+    if "error" not in eski and eski.get("state") == "finished":
+        hc("rm", ad, timeout=15)
+    t0 = time.time()
+    # Mesaj başlangıç argümanı olmaz: --resume ile Claude onu kutuya yazıp göndermiyor.
+    res = hc(*run_argv(ad, r["cwd"], resume=r["oturum"]))
+    if "error" in res:
+        raise SystemExit("uyandırılamadı: %s (elle: %s)" % (res["error"].get("message"), elle(r)))
+    r["durum"] = "uyanik"
+    r["zaman"] = time.time()
+    d[ad] = r
+    save(d)
+    hazir(ad, 90)
+    if mesaj:
+        res = hc("send", ad, mesaj, timeout=120)
+        if "error" in res:
+            raise SystemExit("uyandı ama iletilemedi: %s" % res["error"].get("message"))
+    say("UYANDI %s %.1f sn%s" % (ad, time.time() - t0, " ve mesaj iletildi" if mesaj else ""))
+
+
+def tablo():
+    out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,command="], capture_output=True, text=True).stdout
+    t = {}
+    for line in out.splitlines():
+        p = line.split(None, 2)
+        if len(p) >= 2:
+            t[int(p[0])] = (int(p[1]), p[2] if len(p) > 2 else "")
+    return t
+
+
+def torunlar(pid, t):
+    out, todo = [], [pid]
+    while todo:
+        c = todo.pop()
+        for p, (pp, _) in t.items():
+            if pp == c:
+                out.append(p)
+                todo.append(p)
+    return out
+
+
+def arka_plan(pid):
+    t = tablo()
+    cp = next((k for k in [pid] + torunlar(pid, t) if re.search(r"(^|/)claude(\s|$)", t.get(k, (0, ""))[1])), None)
+    if not cp:
+        return None
+    for k in torunlar(cp, t):
+        cmd = t[k][1]
+        if ARKA_PLAN.search(cmd) and "mcp" not in cmd.lower():
+            return cmd[:70]
+    return None
+
+
+def taslak(ekran):
+    for line in reversed(ekran.splitlines()):
+        s = line.strip()
+        if s.startswith("❯"):
+            return s[1:].replace(" ", " ").strip()
+    return None
+
+
+def uyut(ad, zorla=False):
+    d = load()
+    r = d.get(ad)
+    if not r:
+        return "kayıt yok"
+    g = canli(ad)
+    if not g:
+        r["durum"] = "uyuyor"
+        d[ad] = r
+        save(d)
+        return None
+    st = (g.get("status") or {}).get("state")
+    if st not in ("idle", "done"):
+        return "durum %s" % st
+    if not r.get("oturum") or not oturum_dosyasi(r["oturum"]):
+        return "oturum dosyası yok (uyutulursa geri açılamaz)"
+    bg = arka_plan(g.get("pid"))
+    if bg and not zorla:
+        return "arka planda iş var: %s" % bg
+    if taslak(hc("read", ad, "--lines", "0", timeout=15)):
+        return "giriş kutusunda yazı var"
+    hc("keys", ad, "ctrl+d", timeout=15)
+    time.sleep(0.6)
+    hc("keys", ad, "ctrl+d", timeout=15)
+    for _ in range(50):
+        if not canli(ad):
+            break
+        time.sleep(0.5)
+    else:
+        hc("send", ad, "/exit", timeout=30)
+        time.sleep(5)
+        if canli(ad):
+            return "temiz kapanmadı"
+    hc("rm", ad, timeout=15)
+    r["durum"] = "uyuyor"
+    r["zaman"] = time.time()
+    d[ad] = r
+    save(d)
+    say("UYUDU %s" % ad)
+    return None
+
+
+def tasi_herdr(ad):
+    ad_kontrol(ad)
+    a = json.loads(subprocess.run(["herdr", "agent", "get", ad], capture_output=True, text=True).stdout or "{}")
+    a = (a.get("result") or {}).get("agent") or {}
+    if not a:
+        raise SystemExit("herdr'da yok: %s" % ad)
+    if a.get("agent_status") not in ("idle", "done"):
+        raise SystemExit("boşta değil: %s" % a.get("agent_status"))
+    sid = (a.get("agent_session") or {}).get("value")
+    if not sid or not oturum_dosyasi(sid):
+        raise SystemExit("oturum dosyası yok, taşınmadı")
+    pane, cwd = a["pane_id"], a.get("cwd") or a.get("foreground_cwd")
+    d = load()
+    d[ad] = {"ad": ad, "cwd": cwd, "oturum": sid, "durum": "uyuyor", "zaman": time.time(), "herdr_pane": pane}
+    save(d)  # önce kayıt
+    for _ in range(2):
+        subprocess.run(["herdr", "pane", "send-keys", pane, "ctrl+d"], capture_output=True)
+        time.sleep(0.6)
+    say("TAŞINDI %s: herdr'da kapatıldı, hc'de uyuyor. Pane %s'i elle kapatabilirsin. Uyandır: hc-uyku uyandir %s" % (ad, pane, ad))
+
+
+def durum():
+    d = load()
+    if not d:
+        print("kayıtlı ajan yok")
+    for ad, r in sorted(d.items()):
+        g = canli(ad)
+        st = ((g or {}).get("status") or {}).get("state") if g else "uyuyor"
+        print("%-20s %-8s %s" % (ad, st, r["cwd"]))
+        print("    elle: %s" % elle(r))
+
+
+def izle(dk):
+    say("İZLE başladı: %s dk boş kalan uyur" % dk)
+    while True:
+        for ad, r in list(load().items()):
+            g = canli(ad)
+            if not g:
+                continue
+            st = (g.get("status") or {}).get("state")
+            if st in ("idle", "done") and time.time() - (g.get("status_ms") or 0) / 1000.0 > dk * 60:
+                why = uyut(ad)
+                if why:
+                    say("izle atladı %s: %s" % (ad, why))
+        time.sleep(300)
+
+
+def main(a):
+    if not a:
+        print(__doc__)
+        return 2
+    c = a[0]
+    if c == "baslat" and len(a) >= 3:
+        baslat(a[1], a[2], " ".join(a[3:]) or None)
+    elif c == "gonder" and len(a) >= 3:
+        uyandir(a[1], " ".join(a[2:]))
+    elif c == "uyandir" and len(a) >= 2:
+        uyandir(a[1])
+    elif c == "uyut" and len(a) >= 2:
+        why = uyut(a[1], "--zorla" in a)
+        if why:
+            say("ATLANDI %s: %s" % (a[1], why))
+            return 1
+    elif c == "uyut-bosta":
+        for ad in list(load()):
+            why = uyut(ad)
+            if why:
+                say("ATLANDI %s: %s" % (ad, why))
+    elif c == "tasi-herdr" and len(a) >= 2:
+        tasi_herdr(a[1])
+    elif c == "durum":
+        durum()
+    elif c == "izle":
+        izle(float(a[1]) if len(a) > 1 else 30)
+    else:
+        print(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

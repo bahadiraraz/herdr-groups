@@ -123,6 +123,7 @@ shows the result. Settings live in Herdr's plugin config directory
 | `follow_messages` | `true` | among agents with the same status, the latest change comes first |
 | `only_current_group` | `false` | show only the current workspace's agents (no headers) |
 | `extra_counts_command` | `""` | see below |
+| `header_workspace` | `""` | keep header panes inside this workspace; see below |
 | `[icons]` | | `api = "🚀"`: icon before a workspace header |
 
 Icons can be any character or emoji, no icon font needed. They are padded to the
@@ -142,6 +143,24 @@ are not running count as asleep (together with sleeping panes in Herdr), running
 ones show as `+N awake`. If two workspaces share a label, only the first one with
 agents gets the counts. The command runs every 10 seconds with a 5 second timeout,
 never in the way of the sidebar.
+
+### Keeping the spaces list clean
+
+By default the header entries live in a small workspace of their own, which shows
+as a faint dot at the end of the spaces list. Set `header_workspace` to the label
+(or label prefix) of a workspace you already have, and the header panes move
+into it, hidden behind its first pane (that pane stays zoomed); the extra row
+disappears. Opening that workspace shows its own pane as usual.
+
+## Background agents and performance
+
+Every agent pane Herdr draws costs CPU each time the agent prints. If you run
+many agents, keep only the ones you watch on screen and run the rest headless in
+[herdr-core](https://herdr.dev), asleep when idle. See
+[docs/herdr-core.md](docs/herdr-core.md) (Turkish:
+[docs/herdr-core.tr.md](docs/herdr-core.tr.md)) and
+[`contrib/hc-uyku`](contrib/hc-uyku), a small sleep/wake helper for Claude Code
+agents in herdr-core.
 
 ## How it works
 
