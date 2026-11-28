@@ -14,7 +14,7 @@ and keeps Herdr's own rows: the coloured status dot, the agent name and the tab.
 </p>
 
 <p align="center">
-  <img src="docs/sidebar.png" alt="The Herdr sidebar with agents grouped under workspace headers such as 'api · 1/4' and 'docs · 1 · 1 asleep', and agent counts next to each workspace in the spaces list" width="860">
+  <img src="docs/sidebar.png" alt="The Herdr sidebar with agents grouped under workspace headers such as 'api · 1/4' and 'docs · 1 · 3 asleep · +1 awake', and agent counts next to each workspace in the spaces list" width="860">
 </p>
 
 ## Features
