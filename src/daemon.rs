@@ -275,10 +275,16 @@ fn header_place(workspaces: &[Value]) -> Option<(String, bool)> {
 
 /// Header panes of `ws` in drawing order, plus (when hosted) the host's own
 /// first pane, which the headers hide behind.
+/// Metadata tokens herdr-groups itself reports on panes.
+const OWN_TOKENS: &[&str] = &["grp", "tabk", "gg", "gk", "gsum"];
+
 fn header_panes(ws: &str, hosted: bool) -> Result<(Vec<String>, Option<String>), String> {
-    let panes: Vec<String> = herdr::list("pane.list", "panes")?
-        .iter()
+    let all: Vec<Value> = herdr::list("pane.list", "panes")?
+        .into_iter()
         .filter(|p| p["workspace_id"].as_str() == Some(ws))
+        .collect();
+    let panes: Vec<String> = all
+        .iter()
         .filter_map(|p| p["pane_id"].as_str().map(String::from))
         .collect();
     if !hosted {
@@ -289,7 +295,35 @@ fn header_panes(ws: &str, hosted: bool) -> Result<(Vec<String>, Option<String>),
         .filter_map(|a| Some((a["pane_id"].as_str()?.into(), a["agent"].as_str()?.into())))
         .collect();
     let is_header = |p: &String| kinds.get(p).map(String::as_str) == Some(HEADER_AGENT);
-    let home = panes.iter().find(|p| !is_header(p)).cloned();
+    // The host pane is the workspace's own pane in the headers' tab. Panes other
+    // plugins dock there (a file explorer, say) carry that plugin's metadata
+    // tokens; never pick one of those, or it gets zoomed over everything.
+    let header_tab = all
+        .iter()
+        .find(|p| {
+            p["pane_id"]
+                .as_str()
+                .is_some_and(|id| is_header(&id.to_string()))
+        })
+        .and_then(|p| p["tab_id"].as_str());
+    let foreign = |p: &Value| {
+        p["tokens"]
+            .as_object()
+            .is_some_and(|t| t.keys().any(|k| !OWN_TOKENS.contains(&k.as_str())))
+    };
+    let candidates = || {
+        all.iter().filter(|p| {
+            p["pane_id"]
+                .as_str()
+                .is_some_and(|id| !is_header(&id.to_string()))
+        })
+    };
+    let home = candidates()
+        .filter(|p| header_tab.is_none() || p["tab_id"].as_str() == header_tab)
+        .find(|p| !foreign(p))
+        .or_else(|| candidates().find(|p| !foreign(p)))
+        .or_else(|| candidates().next())
+        .and_then(|p| p["pane_id"].as_str().map(String::from));
     Ok((
         panes.iter().filter(|p| is_header(p)).cloned().collect(),
         home,
