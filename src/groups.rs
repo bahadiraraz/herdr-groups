@@ -175,8 +175,23 @@ pub fn compute(
             .find(|w| s(w, "workspace_id") == Some(wid))
             .and_then(|w| s(w, "label"))
     };
+    // Extra counts are keyed by label. When two workspaces share a label, only
+    // one gets them: the first that has agents, else the first in order.
+    let mut owner: HashMap<&str, &str> = HashMap::new();
+    for pass in 0..2 {
+        for w in workspaces {
+            let (Some(wid), Some(label)) = (s(w, "workspace_id"), s(w, "label")) else {
+                continue;
+            };
+            let has_agents = agents.iter().any(|a| s(a, "workspace_id") == Some(wid));
+            if (pass == 1 || has_agents) && Some(wid) != header_ws {
+                owner.entry(label).or_insert(wid);
+            }
+        }
+    }
     let extra_of = |wid: Option<&str>| -> Extra {
         ws_label(wid)
+            .filter(|l| owner.get(l).copied() == wid)
             .and_then(|l| ctx.extra.get(l))
             .copied()
             .unwrap_or_default()
@@ -672,6 +687,20 @@ mod tests {
         let plan = compute(&a, &w, &t, Some("wh"), &[], &ctx);
         assert_eq!(plan.order, ["w3", "w2", "w1"]);
         assert_eq!(plan.headers[0], "gamma \u{b7} 1");
+    }
+
+    #[test]
+    fn extra_counts_go_to_one_workspace_per_label() {
+        let cfg = Settings::default();
+        let extra = parse_extras(r#"{"alpha": {"total": 5, "awake": 0, "working": 0}}"#);
+        let a = vec![agent("w1:p1", "w1", "w1:t1", "idle")];
+        let w = vec![
+            json!({"workspace_id": "w1", "number": 1, "label": "alpha"}),
+            json!({"workspace_id": "w2", "number": 2, "label": "alpha"}),
+        ];
+        let t = vec![json!({"tab_id": "w1:t1", "label": "main"})];
+        let plan = compute(&a, &w, &t, None, &[], &Ctx::new(&cfg, &extra));
+        assert_eq!(plan.headers.iter().filter(|h| h.contains('+')).count(), 1);
     }
 
     #[test]
