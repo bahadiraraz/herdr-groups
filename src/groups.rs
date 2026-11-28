@@ -301,20 +301,21 @@ pub fn compute(
         } else if cfg.show_working && busy > 0 {
             parts.push(format!("{busy} {}", cfg.language.t("working", "çalışıyor")));
         }
-        if cfg.show_sleeping && sleeping > 0 {
-            parts.push(format!("{sleeping} {}", cfg.language.t("asleep", "uyuyor")));
+        // Asleep: sleeping panes in Herdr plus extra (background) agents that
+        // are not running. Extra agents that are running show separately.
+        let asleep_all = sleeping + extra.total.saturating_sub(extra.awake) as usize;
+        let l = cfg.language;
+        if cfg.show_sleeping && asleep_all > 0 {
+            parts.push(format!("{asleep_all} {}", l.t("asleep", "uyuyor")));
         }
-        if extra.total > 0 {
-            let l = cfg.language;
-            let mut p = format!("+{} {}", extra.total, l.t("background", "arkada"));
+        if extra.awake > 0 {
+            let mut p = format!("+{} {}", extra.awake, l.t("awake", "açık"));
             if extra.working > 0 {
                 p.push_str(&format!(
                     " ({} {})",
                     extra.working,
                     l.t("working", "çalışıyor")
                 ));
-            } else if extra.awake > 0 {
-                p.push_str(&format!(" ({} {})", extra.awake, l.t("awake", "açık")));
             }
             parts.push(p);
         }
@@ -700,7 +701,13 @@ mod tests {
         ];
         let t = vec![json!({"tab_id": "w1:t1", "label": "main"})];
         let plan = compute(&a, &w, &t, None, &[], &Ctx::new(&cfg, &extra));
-        assert_eq!(plan.headers.iter().filter(|h| h.contains('+')).count(), 1);
+        assert_eq!(
+            plan.headers
+                .iter()
+                .filter(|h| h.contains("5 asleep"))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -720,9 +727,9 @@ mod tests {
             plan.headers,
             [
                 "beta \u{b7} 1/2",
-                "gamma \u{b7} 1 \u{b7} +2 background (1 working)",
+                "gamma \u{b7} 1 \u{b7} +2 awake (1 working)",
                 "alpha \u{b7} 2",
-                "docs \u{b7} +21 background (3 awake)",
+                "docs \u{b7} 18 asleep \u{b7} +3 awake",
             ]
         );
     }

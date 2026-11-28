@@ -312,7 +312,7 @@ fn ensure_headers(
         if kind.get(p.as_str()) != Some(&HEADER_AGENT) {
             herdr::call(
                 "pane.report_agent",
-                json!({"pane_id": p, "source": source(), "agent": HEADER_AGENT, "state": "idle"}),
+                json!({"pane_id": p, "source": source(), "agent": HEADER_AGENT, "state": "unknown"}),
             )?;
         }
     }

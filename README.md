@@ -137,8 +137,11 @@ If some of your agents run elsewhere (a background runner, a remote box), point
 { "api": { "total": 21, "awake": 3, "working": 1 } }
 ```
 
-The header then reads `api · 1/4 · +21 background (1 working)`. The command runs
-every 10 seconds with a 5 second timeout, never in the way of the sidebar.
+The header then reads `api · 1/4 · 18 asleep · +3 awake (1 working)`: agents that
+are not running count as asleep (together with sleeping panes in Herdr), running
+ones show as `+N awake`. If two workspaces share a label, only the first one with
+agents gets the counts. The command runs every 10 seconds with a 5 second timeout,
+never in the way of the sidebar.
 
 ## How it works
 
