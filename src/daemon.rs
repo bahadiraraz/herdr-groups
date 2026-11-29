@@ -338,6 +338,18 @@ fn report_header(pane: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
+/// Zoom the host pane, but only when it is not zoomed and focused in its tab
+/// already: Herdr's pane.zoom also switches to that pane's workspace, so
+/// calling it every round pulled the user back from wherever they had clicked.
+fn zoom_home(home: &str) -> Result<(), String> {
+    let layout = herdr::call("pane.layout", json!({"pane_id": home}))?;
+    let l = &layout["layout"];
+    if l["zoomed"].as_bool() == Some(true) && l["focused_pane_id"].as_str() == Some(home) {
+        return Ok(());
+    }
+    herdr::call("pane.zoom", json!({"pane_id": home, "mode": "on"})).map(|_| ())
+}
+
 /// Hosted: the header panes sit in a column right of the host's first pane,
 /// which stays zoomed so only it shows.
 fn ensure_hosted(ws: &str, want: usize) -> Result<(Vec<String>, Option<String>), String> {
@@ -360,7 +372,7 @@ fn ensure_hosted(ws: &str, want: usize) -> Result<(Vec<String>, Option<String>),
         herdr::call("pane.close", json!({"pane_id": panes.last()}))?;
         panes = header_panes(ws, true)?.0;
     }
-    herdr::call("pane.zoom", json!({"pane_id": home, "mode": "on"}))?;
+    zoom_home(&home)?;
     Ok((panes, Some(home)))
 }
 
