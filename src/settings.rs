@@ -35,6 +35,9 @@ pub struct Settings {
     pub show_total: bool,
     pub show_working: bool,
     pub show_sleeping: bool,
+    /// Background agents: show only how many are working ("· 5 working in
+    /// background") instead of asleep/awake counts.
+    pub background_working_only: bool,
     /// Agent kinds that mean "asleep" (besides agent_status = "sleeping").
     pub sleeping_kinds: Vec<String>,
     pub working_first: bool,
@@ -74,6 +77,7 @@ impl Default for Settings {
             show_total: true,
             show_working: true,
             show_sleeping: true,
+            background_working_only: false,
             sleeping_kinds: vec!["letta".into()],
             working_first: true,
             status_order: STATUSES.iter().map(|s| s.to_string()).collect(),
@@ -178,6 +182,7 @@ pub fn parse(text: &str) -> Settings {
         show_total: b("show_total", d.show_total),
         show_working: b("show_working", d.show_working),
         show_sleeping: b("show_sleeping", d.show_sleeping),
+        background_working_only: b("background_working_only", d.background_working_only),
         sleeping_kinds: list(doc.get("sleeping_agent_kinds")).unwrap_or(d.sleeping_kinds),
         working_first: b("working_first", d.working_first),
         status_order: list(doc.get("status_order")).unwrap_or(d.status_order),
@@ -235,6 +240,7 @@ pub fn render(text: &str, s: &Settings) -> String {
     set("show_total", value(s.show_total));
     set("show_working", value(s.show_working));
     set("show_sleeping", value(s.show_sleeping));
+    set("background_working_only", value(s.background_working_only));
     set("sleeping_agent_kinds", arr(&s.sleeping_kinds));
     set("working_first", value(s.working_first));
     set("status_order", arr(&s.status_order));

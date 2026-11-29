@@ -110,6 +110,7 @@ shows the result. Settings live in Herdr's plugin config directory
 | `show_total` | `true` | `api · 4` |
 | `show_working` | `true` | `api · 1/4` while agents work |
 | `show_sleeping` | `true` | `· 2 asleep` |
+| `background_working_only` | `false` | background agents (`extra_counts_command`) show only `· 5 working in background` |
 | `sleeping_agent_kinds` | `["letta"]` | agent kinds that count as asleep; status `sleeping` always does |
 | `header_bold` | `true` | bold headers |
 | `header_color` | `"auto"` | `auto` (theme), `none` or `#rrggbb` |

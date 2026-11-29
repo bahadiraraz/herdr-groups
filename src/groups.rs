@@ -303,12 +303,24 @@ pub fn compute(
         }
         // Asleep: sleeping panes in Herdr plus extra (background) agents that
         // are not running. Extra agents that are running show separately.
-        let asleep_all = sleeping + extra.total.saturating_sub(extra.awake) as usize;
         let l = cfg.language;
+        let asleep_all = if cfg.background_working_only {
+            sleeping
+        } else {
+            sleeping + extra.total.saturating_sub(extra.awake) as usize
+        };
         if cfg.show_sleeping && asleep_all > 0 {
             parts.push(format!("{asleep_all} {}", l.t("asleep", "uyuyor")));
         }
-        if extra.awake > 0 {
+        if cfg.background_working_only {
+            if extra.working > 0 {
+                parts.push(format!(
+                    "{} {}",
+                    extra.working,
+                    l.t("working in background", "arkada çalışıyor")
+                ));
+            }
+        } else if extra.awake > 0 {
             let mut p = format!("+{} {}", extra.awake, l.t("awake", "açık"));
             if extra.working > 0 {
                 p.push_str(&format!(
@@ -732,6 +744,26 @@ mod tests {
                 "docs \u{b7} 18 asleep \u{b7} +3 awake",
             ]
         );
+    }
+
+    #[test]
+    fn background_working_only_text() {
+        let (a, w, t) = fixture();
+        let extra = parse_extras(
+            r#"{"docs": {"total": 21, "awake": 3, "working": 2},
+                "gamma": {"total": 2, "awake": 1, "working": 0}}"#,
+        );
+        let cfg = Settings {
+            background_working_only: true,
+            ..Settings::default()
+        };
+        let mut w = w;
+        w.push(json!({"workspace_id": "w7", "number": 7, "label": "docs"}));
+        let plan = compute(&a, &w, &t, Some("wh"), &[], &Ctx::new(&cfg, &extra));
+        assert!(plan
+            .headers
+            .contains(&"docs \u{b7} 2 working in background".to_string()));
+        assert!(plan.headers.contains(&"gamma \u{b7} 1".to_string()));
     }
 
     #[test]
