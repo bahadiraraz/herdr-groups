@@ -121,7 +121,7 @@ shows the result. Settings live in Herdr's plugin config directory
 | `status_order` | `["working", "blocked", "done", "idle", "unknown"]` | order inside a group |
 | `hide_empty_groups` | `true` | `false` shows workspaces without agents as `label · 0` |
 | `follow_focus` | `false` | the focused agent's group moves to the top |
-| `follow_messages` | `true` | among agents with the same status, the latest change comes first |
+| `follow_messages` | `false` | among agents with the same status, the latest change comes first (rows move when an agent is clicked, since that marks it seen) |
 | `only_current_group` | `false` | show only the current workspace's agents (no headers) |
 | `extra_counts_command` | `""` | see below |
 | `header_workspace` | `""` | keep header panes inside this workspace; see below |

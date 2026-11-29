@@ -87,7 +87,7 @@ impl Default for Settings {
             gap_line: true,
             show_tab: true,
             follow_focus: false,
-            follow_messages: true,
+            follow_messages: false,
             only_current_group: false,
             spaces_summary: true,
             extra_counts_command: String::new(),

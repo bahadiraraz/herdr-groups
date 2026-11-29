@@ -236,7 +236,15 @@ pub fn compute(
 
     let status = |a: &Value| s(a, "agent_status").unwrap_or("unknown").to_string();
     let asleep = |a: &Value| cfg.is_sleeping(s(a, "agent").unwrap_or(""), &status(a));
-    let rank = |a: &Value| if asleep(a) { 5 } else { cfg.rank(&status(a)) };
+    // "done" ranks as "idle": focusing a done agent marks it seen (idle), and
+    // ranking on that moved the clicked row from under the mouse.
+    let rank = |a: &Value| {
+        if asleep(a) {
+            return 5;
+        }
+        let st = status(a);
+        cfg.rank(if st == "done" { "idle" } else { &st })
+    };
     let order = |g: &Group| -> (u8, u8, u64) {
         let working = g
             .members
@@ -477,8 +485,10 @@ mod tests {
             sorted(&plan),
             [
                 "wh:p1", "w2:p2", "w2:p1", // beta (working) header, working, idle
-                "wh:p2", "wh:p3", "w1:p2", "w1:p1", // gap, alpha header, done, idle
-                "wh:p4", "wh:p5", "w3:p1", // gap, gamma header
+                // gap, alpha header; done and idle rank alike (clicking a done
+                // agent marks it idle; the row must not move), so pane order
+                "wh:p2", "wh:p3", "w1:p1", "w1:p2", "wh:p4", "wh:p5",
+                "w3:p1", // gap, gamma header
             ]
         );
         assert_eq!(plan.tokens["wh:p2"]["grp"].as_deref(), Some("\u{200b}"));
